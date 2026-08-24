@@ -1,0 +1,1028 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Boarding Pass | نظام تسجيل الرحلة</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;500;600;700;800;900&family=Courier+Prime&display=swap" rel="stylesheet">
+<script src="https://cdn.tailwindcss.com"></script>
+<script src="https://unpkg.com/lucide@latest/dist/umd/lucide.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/qrcode@1.5.3/build/qrcode.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/jsbarcode@3.11.6/dist/JsBarcode.all.min.js"></script>
+<script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/jspdf@2.5.1/dist/jspdf.umd.min.js"></script>
+<script>
+  tailwind.config = {
+    theme: {
+      extend: {
+        fontFamily: { cairo: ['Cairo', 'sans-serif'], mono: ['Courier Prime', 'monospace'] },
+        colors: {
+          night: { 950: '#050b16', 900: '#0a1428', 800: '#0f1e3d', 700: '#16294f', 600: '#1e3660' },
+          sky: { 400: '#38bdf8', 500: '#0ea5e9', 300:'#7dd3fc' },
+          gold: { 400: '#fbbf24', 500: '#f59e0b' }
+        },
+        boxShadow: { glow: '0 0 40px -10px rgba(56,189,248,0.35)' }
+      }
+    }
+  }
+</script>
+<style>
+  * { font-family: 'Cairo', sans-serif; }
+  body { background: radial-gradient(ellipse at top, #0f1e3d 0%, #050b16 60%); background-attachment: fixed; }
+  .glass { background: rgba(15,30,61,0.55); backdrop-filter: blur(18px); border: 1px solid rgba(125,211,252,0.12); }
+  .glass-light { background: rgba(255,255,255,0.04); backdrop-filter: blur(14px); border: 1px solid rgba(255,255,255,0.08); }
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-thumb { background: #1e3660; border-radius: 8px; }
+  .split-line { background-image: repeating-linear-gradient(to bottom, transparent 0, transparent 6px, rgba(148,163,184,0.5) 6px, rgba(148,163,184,0.5) 13px); width: 2px; }
+  .notch { position:absolute; width:26px; height:26px; background:#050b16; border-radius:50%; }
+  .board-flicker { animation: flicker 3.5s infinite; }
+  @keyframes flicker { 0%,100%{opacity:1} 50%{opacity:.55} }
+  .fade-in { animation: fadein .35s ease both; }
+  @keyframes fadein { from{opacity:0; transform:translateY(6px)} to{opacity:1; transform:translateY(0)} }
+  .spinner { border: 3px solid rgba(255,255,255,0.15); border-top-color:#38bdf8; border-radius:50%; width:34px; height:34px; animation: spin 0.8s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  input, select, textarea { color-scheme: dark; }
+  .btn-primary { background: linear-gradient(135deg,#0ea5e9,#0369a1); }
+  .btn-primary:hover { filter: brightness(1.1); }
+  .toast { animation: slideup .3s ease both; }
+  @keyframes slideup { from{opacity:0; transform:translateY(20px)} to{opacity:1; transform:translateY(0)} }
+</style>
+</head>
+<body class="min-h-screen text-slate-100">
+
+<div id="app" class="min-h-screen"></div>
+<div id="toast-container" class="fixed bottom-4 left-1/2 -translate-x-1/2 z-[999] flex flex-col gap-2 items-center"></div>
+<div id="hidden-render" class="fixed -top-[9999px] -left-[9999px]"></div>
+
+<script type="module">
+/* =========================================================================
+   FIREBASE CONFIG — استبدل القيم دي ببيانات مشروعك من Firebase Console
+   Project Settings > General > Your apps > Web app > SDK config
+   ========================================================================= */
+import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+import {
+  getFirestore, doc, getDoc, setDoc, updateDoc, deleteDoc,
+  collection, onSnapshot, query, where, addDoc, serverTimestamp
+} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+import {
+  getStorage, ref, uploadBytes, getDownloadURL
+} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-storage.js";
+
+const firebaseConfig = {
+  apiKey: "YOUR_API_KEY",
+  authDomain: "YOUR_PROJECT.firebaseapp.com",
+  projectId: "YOUR_PROJECT_ID",
+  storageBucket: "YOUR_PROJECT.appspot.com",
+  messagingSenderId: "YOUR_SENDER_ID",
+  appId: "YOUR_APP_ID"
+};
+
+const fbApp = initializeApp(firebaseConfig);
+const db = getFirestore(fbApp);
+const storage = getStorage(fbApp);
+
+/* ========================================================================
+   GLOBAL STATE
+   ======================================================================== */
+const DEFAULT_CONFIG = {
+  eventDetails: { from: "القاهرة", to: "الوجهة", announcement: "أهلاً بكم! برجاء سداد الرسوم لدى المسؤول.", adminPin: "Admin" },
+  ticketSettings: {
+    isReleased: false,
+    releaseDateTime: "",
+    visibleFields: { photo: true, groupName: true, groupBadge: true, slotDetails: true, assemblyPoint: true, qrCode: true }
+  },
+  groups: [
+    { id: "group_1", name: "Eagle Team", color: "#2563EB" },
+    { id: "group_2", name: "Falcon Team", color: "#DC2626" }
+  ],
+  slots: []
+};
+
+const state = {
+  view: "landing", // landing | register | search | ticket | admin-login | admin-dashboard
+  config: null,
+  attendees: [],
+  loading: true,
+  isAdmin: sessionStorage.getItem("isAdmin") === "true",
+  currentTicketId: null,
+  adminTab: "pending",
+  scannerActive: false,
+  photoDataUrl: null,
+  photoFile: null,
+  registering: false
+};
+
+let unsubAttendees = null, unsubConfig = null;
+
+async function bootstrap() {
+  const cfgRef = doc(db, "config", "main");
+  const snap = await getDoc(cfgRef).catch(() => null);
+  if (!snap || !snap.exists()) {
+    await setDoc(cfgRef, DEFAULT_CONFIG).catch(e => console.warn("Could not seed config — check Firebase rules/config", e));
+  }
+  unsubConfig = onSnapshot(cfgRef, (s) => {
+    state.config = s.exists() ? s.data() : DEFAULT_CONFIG;
+    state.loading = false;
+    render();
+  }, (err) => { console.error(err); state.loading = false; state.config = DEFAULT_CONFIG; render(); });
+
+  unsubAttendees = onSnapshot(collection(db, "attendees"), (qs) => {
+    state.attendees = qs.docs.map(d => ({ _docId: d.id, ...d.data() }));
+    render();
+  }, (err) => console.error(err));
+}
+bootstrap();
+
+/* ========================================================================
+   HELPERS
+   ======================================================================== */
+function toast(msg, type = "info") {
+  const el = document.createElement("div");
+  const colors = { info: "bg-night-700 border-sky-400/30", success: "bg-emerald-900/80 border-emerald-400/30", error: "bg-red-900/80 border-red-400/30" };
+  el.className = `toast glass px-5 py-3 rounded-2xl border ${colors[type]} text-sm shadow-lg`;
+  el.textContent = msg;
+  document.getElementById("toast-container").appendChild(el);
+  setTimeout(() => { el.style.opacity = "0"; el.style.transition = "opacity .3s"; setTimeout(() => el.remove(), 300); }, 2800);
+}
+
+function genAttendeeId() {
+  const letters = "ABCDEFGHJKLMNPQRSTUVWXYZ";
+  const num = Math.floor(1000 + Math.random() * 9000);
+  const letter = letters[Math.floor(Math.random() * letters.length)];
+  return `FL-${num}${letter}`;
+}
+
+function computeAge(dobStr) {
+  if (!dobStr) return null;
+  const dob = new Date(dobStr);
+  const diff = Date.now() - dob.getTime();
+  return Math.floor(diff / (365.25 * 24 * 3600 * 1000));
+}
+
+function fmtDateTime(iso) {
+  if (!iso) return "—";
+  try {
+    const d = new Date(iso);
+    return d.toLocaleString("ar-EG", { dateStyle: "medium", timeStyle: "short" });
+  } catch { return iso; }
+}
+
+// Balanced allocation: pick group minimizing same-gender count, tie-break by total count, then by age balance
+function assignGroup(attendee, groups, attendees) {
+  if (!groups || !groups.length) return null;
+  const locked = attendees.filter(a => a.isGroupLocked);
+  let best = null, bestScore = Infinity;
+  for (const g of groups) {
+    const inGroup = locked.filter(a => a.groupId === g.id);
+    const sameGenderCount = inGroup.filter(a => a.gender === attendee.gender).length;
+    const totalCount = inGroup.length;
+    const ages = inGroup.map(a => computeAge(a.dob)).filter(x => x !== null);
+    const avgAge = ages.length ? ages.reduce((a, b) => a + b, 0) / ages.length : 0;
+    const myAge = computeAge(attendee.dob) || avgAge;
+    const ageDelta = Math.abs(myAge - avgAge) / 100; // small tie-break weight
+    const score = sameGenderCount * 1000 + totalCount * 10 + ageDelta;
+    if (score < bestScore) { bestScore = score; best = g.id; }
+  }
+  return best;
+}
+
+function assignSlot(slots, attendees) {
+  if (!slots || !slots.length) return null;
+  const approved = attendees.filter(a => a.status === "approved" && a.slotId);
+  const available = slots.filter(s => {
+    const count = approved.filter(a => a.slotId === s.id).length;
+    return count < (s.capacity || Infinity);
+  });
+  if (!available.length) return null;
+  return available[Math.floor(Math.random() * available.length)].id;
+}
+
+function getGroup(id) { return (state.config?.groups || []).find(g => g.id === id); }
+function getSlot(id) { return (state.config?.slots || []).find(s => s.id === id); }
+
+function ticketsCurrentlyVisible() {
+  const ts = state.config?.ticketSettings;
+  if (!ts) return false;
+  if (ts.isReleased) return true;
+  if (ts.releaseDateTime) return new Date() >= new Date(ts.releaseDateTime);
+  return false;
+}
+
+/* ========================================================================
+   RENDER: ROOT
+   ======================================================================== */
+function render() {
+  const app = document.getElementById("app");
+  if (state.loading) { app.innerHTML = renderLoading(); return; }
+  let html = "";
+  if (state.view === "landing") html = renderLanding();
+  else if (state.view === "register") html = renderRegister();
+  else if (state.view === "search") html = renderSearch();
+  else if (state.view === "ticket") html = renderTicketView();
+  else if (state.view === "admin-login") html = renderAdminLogin();
+  else if (state.view === "admin-dashboard") html = renderAdminDashboard();
+  app.innerHTML = html;
+  lucide.createIcons();
+  attachHandlers();
+}
+
+function renderLoading() {
+  return `<div class="min-h-screen flex items-center justify-center"><div class="spinner"></div></div>`;
+}
+
+function navbar() {
+  const ann = state.config?.eventDetails?.announcement || "";
+  return `
+  <div class="sticky top-0 z-40">
+    <div class="glass border-b border-sky-400/10">
+      <div class="max-w-6xl mx-auto px-4 py-3 flex items-center justify-between">
+        <div class="flex items-center gap-2 cursor-pointer" data-nav="landing">
+          <div class="w-9 h-9 rounded-full bg-gradient-to-br from-sky-400 to-sky-700 flex items-center justify-center">
+            <i data-lucide="plane" class="w-5 h-5 text-white -rotate-45"></i>
+          </div>
+          <span class="font-extrabold text-lg tracking-wide">BOARDING<span class="text-sky-400">.PASS</span></span>
+        </div>
+        <div class="flex items-center gap-2">
+          <button data-nav="search" class="hidden sm:flex items-center gap-1.5 px-3 py-2 rounded-xl glass-light hover:bg-white/10 text-sm transition">
+            <i data-lucide="search" class="w-4 h-4"></i> استرجاع الحجز
+          </button>
+          <button data-nav="${state.isAdmin ? 'admin-dashboard' : 'admin-login'}" class="p-2 rounded-xl glass-light hover:bg-white/10 transition" title="Admin Gateway">
+            <i data-lucide="menu" class="w-5 h-5"></i>
+          </button>
+        </div>
+      </div>
+    </div>
+    ${ann ? `<div class="bg-gold-500/10 border-b border-gold-500/20 text-gold-400 text-sm py-2 overflow-hidden whitespace-nowrap">
+      <div class="board-flicker text-center">📢 ${escapeHtml(ann)}</div>
+    </div>` : ""}
+  </div>`;
+}
+
+function escapeHtml(s) { const d = document.createElement("div"); d.textContent = s ?? ""; return d.innerHTML; }
+
+/* ========================================================================
+   LANDING
+   ======================================================================== */
+function renderLanding() {
+  const ev = state.config?.eventDetails || {};
+  return `
+  ${navbar()}
+  <div class="max-w-5xl mx-auto px-4 py-16 text-center fade-in">
+    <div class="inline-flex items-center gap-2 px-4 py-1.5 rounded-full glass-light text-sky-300 text-xs mb-6 tracking-widest">
+      <i data-lucide="radio" class="w-3.5 h-3.5"></i> FLIGHT INFO • ${escapeHtml(ev.from || '')} → ${escapeHtml(ev.to || '')}
+    </div>
+    <h1 class="text-4xl md:text-6xl font-black mb-4 leading-tight">
+      احجز <span class="text-sky-400">بطاقة صعودك</span> الآن
+    </h1>
+    <p class="text-slate-400 max-w-xl mx-auto mb-10">سجّل بياناتك للحصول على رقم حجزك الخاص، وتابع حالة تذكرتك أول بأول حتى موعد الإقلاع.</p>
+    <div class="flex flex-wrap items-center justify-center gap-4">
+      <button data-nav="register" class="btn-primary px-8 py-4 rounded-2xl font-bold shadow-glow flex items-center gap-2 text-lg">
+        <i data-lucide="ticket"></i> ابدأ التسجيل
+      </button>
+      <button data-nav="search" class="glass-light px-8 py-4 rounded-2xl font-bold hover:bg-white/10 transition flex items-center gap-2 text-lg">
+        <i data-lucide="qr-code"></i> استرجاع بيانات حجزي
+      </button>
+    </div>
+  </div>
+  <div class="max-w-5xl mx-auto px-4 pb-20 grid grid-cols-1 sm:grid-cols-3 gap-5">
+    ${[
+      ["user-check","تسجيل سريع","بيانات بسيطة وصورة شخصية وهتاخد رقم حجز فريد فورًا"],
+      ["users","توزيع متوازن","خوارزمية توزيع الجروبات بتوازن بين الجنس والعمر تلقائيًا"],
+      ["scan-line","بوابة صعود","تذكرة صعود حقيقية بـ QR / Barcode لحظة اعتماد الأدمن"]
+    ].map(([icon,t,d]) => `
+      <div class="glass rounded-2xl p-6 text-right hover:border-sky-400/30 transition">
+        <i data-lucide="${icon}" class="w-6 h-6 text-sky-400 mb-3"></i>
+        <div class="font-bold mb-1">${t}</div>
+        <div class="text-slate-400 text-sm">${d}</div>
+      </div>`).join("")}
+  </div>`;
+}
+
+/* ========================================================================
+   REGISTER
+   ======================================================================== */
+function renderRegister() {
+  return `
+  ${navbar()}
+  <div class="max-w-2xl mx-auto px-4 py-10 fade-in">
+    <button data-nav="landing" class="text-slate-400 text-sm mb-4 flex items-center gap-1 hover:text-sky-400">
+      <i data-lucide="arrow-right" class="w-4 h-4"></i> رجوع
+    </button>
+    <div class="glass rounded-3xl p-6 md:p-8">
+      <h2 class="text-2xl font-extrabold mb-1">تسجيل بيانات المسافر</h2>
+      <p class="text-slate-400 text-sm mb-6">هتحصل على رقم حجز فريد بعد الإرسال — لازم تحتفظ بيه</p>
+      <form id="register-form" class="space-y-4">
+        <div>
+          <label class="block text-sm text-slate-400 mb-1.5">الاسم رباعي</label>
+          <input required name="fullName" placeholder="الاسم الأول الأب الجد اللقب" class="w-full glass-light rounded-xl px-4 py-3 outline-none focus:ring-2 focus:ring-sky-400/50" />
+        </div>
+        <div class="grid grid-cols-2 gap-4">
+          <div>
+            <label class="block text-sm text-slate-400 mb-1.5">رقم الموبايل</label>
+            <input required name="phone" type="tel" placeholder="01000000000" class="w-full glass-light rounded-xl px-4 py-3 outline-none focus:ring-2 focus:ring-sky-400/50" />
+          </div>
+          <div>
+            <label class="block text-sm text-slate-400 mb-1.5">تاريخ الميلاد</label>
+            <input required name="dob" type="date" class="w-full glass-light rounded-xl px-4 py-3 outline-none focus:ring-2 focus:ring-sky-400/50" />
+          </div>
+        </div>
+        <div>
+          <label class="block text-sm text-slate-400 mb-1.5">النوع</label>
+          <div class="flex gap-3">
+            <label class="flex-1 glass-light rounded-xl px-4 py-3 flex items-center gap-2 cursor-pointer has-[:checked]:ring-2 has-[:checked]:ring-sky-400">
+              <input type="radio" name="gender" value="male" required class="accent-sky-400" /> ذكر
+            </label>
+            <label class="flex-1 glass-light rounded-xl px-4 py-3 flex items-center gap-2 cursor-pointer has-[:checked]:ring-2 has-[:checked]:ring-sky-400">
+              <input type="radio" name="gender" value="female" required class="accent-sky-400" /> أنثى
+            </label>
+          </div>
+        </div>
+        <div>
+          <label class="block text-sm text-slate-400 mb-1.5">الصورة الشخصية</label>
+          <div class="flex items-center gap-4">
+            <div id="photo-preview" class="w-20 h-20 rounded-2xl glass-light flex items-center justify-center overflow-hidden shrink-0">
+              <i data-lucide="camera" class="w-6 h-6 text-slate-500"></i>
+            </div>
+            <input id="photo-input" type="file" accept="image/*" class="text-sm text-slate-400" />
+          </div>
+        </div>
+        <button type="submit" id="submit-register" class="w-full btn-primary py-4 rounded-2xl font-bold text-lg mt-2 flex items-center justify-center gap-2">
+          <i data-lucide="send"></i> إرسال الطلب
+        </button>
+      </form>
+    </div>
+  </div>`;
+}
+
+async function handleRegisterSubmit(e) {
+  e.preventDefault();
+  if (state.registering) return;
+  const form = e.target;
+  const fd = new FormData(form);
+  const fullName = fd.get("fullName")?.trim();
+  const phone = fd.get("phone")?.trim();
+  const dob = fd.get("dob");
+  const gender = fd.get("gender");
+  if (!fullName || !phone || !dob || !gender) { toast("من فضلك اكمل كل الحقول", "error"); return; }
+
+  state.registering = true;
+  const btn = document.getElementById("submit-register");
+  btn.disabled = true; btn.innerHTML = `<div class="spinner !w-5 !h-5 !border-2"></div>`;
+
+  try {
+    let photoUrl = "";
+    if (state.photoFile) {
+      const path = `photos/${Date.now()}_${state.photoFile.name}`;
+      const sref = ref(storage, path);
+      await uploadBytes(sref, state.photoFile);
+      photoUrl = await getDownloadURL(sref);
+    }
+    let id = genAttendeeId();
+    // best-effort uniqueness check
+    for (let i = 0; i < 3; i++) {
+      const q = query(collection(db, "attendees"), where("id", "==", id));
+      const existing = state.attendees.find(a => a.id === id);
+      if (!existing) break;
+      id = genAttendeeId();
+    }
+    await addDoc(collection(db, "attendees"), {
+      id, fullName, phone, dob, gender, photoUrl,
+      status: "pending", groupId: null, slotId: null, isGroupLocked: false,
+      createdAt: new Date().toISOString()
+    });
+    state.registering = false;
+    state.currentTicketId = id;
+    state.view = "ticket";
+    render();
+    toast("تم إرسال طلبك بنجاح ✈️", "success");
+  } catch (err) {
+    console.error(err);
+    toast("حصل خطأ أثناء الإرسال — تأكد من إعدادات Firebase", "error");
+    state.registering = false;
+    btn.disabled = false; btn.innerHTML = `<i data-lucide="send"></i> إرسال الطلب`;
+    lucide.createIcons();
+  }
+}
+
+/* ========================================================================
+   SEARCH / RETRIEVE BOOKING
+   ======================================================================== */
+function renderSearch() {
+  return `
+  ${navbar()}
+  <div class="max-w-md mx-auto px-4 py-16 fade-in">
+    <button data-nav="landing" class="text-slate-400 text-sm mb-4 flex items-center gap-1 hover:text-sky-400">
+      <i data-lucide="arrow-right" class="w-4 h-4"></i> رجوع
+    </button>
+    <div class="glass rounded-3xl p-8 text-center">
+      <i data-lucide="search" class="w-10 h-10 text-sky-400 mx-auto mb-4"></i>
+      <h2 class="text-xl font-bold mb-1">استرجاع الحجز</h2>
+      <p class="text-slate-400 text-sm mb-6">ادخل رقم الحجز الخاص بيك (مثال: FL-1234A)</p>
+      <form id="search-form" class="flex gap-2">
+        <input name="bookingId" required placeholder="FL-XXXX" class="flex-1 glass-light rounded-xl px-4 py-3 outline-none text-center font-mono tracking-wider uppercase focus:ring-2 focus:ring-sky-400/50" />
+        <button class="btn-primary px-5 rounded-xl font-bold"><i data-lucide="arrow-left"></i></button>
+      </form>
+    </div>
+  </div>`;
+}
+
+function handleSearchSubmit(e) {
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  const id = fd.get("bookingId")?.trim().toUpperCase();
+  const found = state.attendees.find(a => a.id === id);
+  if (!found) { toast("لم يتم العثور على حجز بهذا الرقم", "error"); return; }
+  state.currentTicketId = id;
+  state.view = "ticket";
+  render();
+}
+
+/* ========================================================================
+   TICKET / BOARDING PASS
+   ======================================================================== */
+function boardingPassHTML(attendee, opts = {}) {
+  const vf = state.config?.ticketSettings?.visibleFields || {};
+  const group = getGroup(attendee.groupId);
+  const slot = getSlot(attendee.slotId);
+  const ev = state.config?.eventDetails || {};
+  const showTicket = ticketsCurrentlyVisible() && attendee.status === "approved";
+  const qrId = `qr-${attendee.id}-${opts.suffix || "x"}`;
+  const barId = `bar-${attendee.id}-${opts.suffix || "x"}`;
+
+  return `
+  <div class="relative rounded-3xl overflow-hidden glass border border-sky-400/20 shadow-glow" style="max-width:520px;margin:0 auto;">
+    <div class="grid grid-cols-[1fr_auto_120px]">
+      <!-- MAIN STUB -->
+      <div class="p-6 relative">
+        <div class="flex items-center justify-between mb-4">
+          <div class="flex items-center gap-2">
+            <i data-lucide="plane" class="w-5 h-5 text-sky-400 -rotate-45"></i>
+            <span class="font-black tracking-widest text-sm">BOARDING PASS</span>
+          </div>
+          <span class="text-[10px] px-2 py-1 rounded-full ${attendee.status === 'approved' ? 'bg-emerald-500/20 text-emerald-400' : 'bg-gold-500/20 text-gold-400'} font-bold">
+            ${attendee.status === 'approved' ? 'APPROVED' : 'PENDING'}
+          </span>
+        </div>
+        <div class="flex items-center gap-4 mb-5">
+          ${vf.photo && attendee.photoUrl ? `<img src="${attendee.photoUrl}" class="w-16 h-16 rounded-2xl object-cover border border-sky-400/30" />` :
+            `<div class="w-16 h-16 rounded-2xl glass-light flex items-center justify-center"><i data-lucide="user" class="w-7 h-7 text-slate-500"></i></div>`}
+          <div>
+            <div class="text-[11px] text-slate-400">PASSENGER</div>
+            <div class="font-bold text-lg">${escapeHtml(attendee.fullName)}</div>
+            <div class="font-mono text-sky-400 text-sm tracking-wider">${attendee.id}</div>
+          </div>
+        </div>
+        <div class="flex items-center justify-between mb-5">
+          <div class="text-center">
+            <div class="text-[10px] text-slate-400">FROM</div>
+            <div class="font-bold">${escapeHtml(ev.from || '—')}</div>
+          </div>
+          <i data-lucide="plane" class="w-5 h-5 text-slate-500 -rotate-45"></i>
+          <div class="text-center">
+            <div class="text-[10px] text-slate-400">TO</div>
+            <div class="font-bold">${escapeHtml(ev.to || '—')}</div>
+          </div>
+        </div>
+        <div class="grid grid-cols-2 gap-3 text-sm">
+          ${vf.slotDetails ? `<div><div class="text-[10px] text-slate-400">DEPARTURE</div><div class="font-semibold">${slot ? fmtDateTime(slot.dateTime) : (showTicket ? 'غير محدد' : '••••')}</div></div>` : ""}
+          ${vf.assemblyPoint ? `<div><div class="text-[10px] text-slate-400">GATE / ASSEMBLY</div><div class="font-semibold">${slot?.assemblyPoint || (showTicket ? '—' : '••••')}</div></div>` : ""}
+          ${vf.groupName ? `<div><div class="text-[10px] text-slate-400">GROUP</div><div class="font-semibold flex items-center gap-1.5">
+            ${vf.groupBadge && group ? `<span class="w-2.5 h-2.5 rounded-full inline-block" style="background:${group.color}"></span>` : ""}
+            ${group ? escapeHtml(group.name) : (showTicket ? '—' : '••••')}</div></div>` : ""}
+        </div>
+      </div>
+      <div class="split-line my-4"></div>
+      <!-- STUB -->
+      <div class="p-4 flex flex-col items-center justify-center gap-3 bg-black/10">
+        ${vf.qrCode ? `<canvas id="${qrId}" width="90" height="90" class="rounded-lg"></canvas>` : `<i data-lucide="lock" class="w-8 h-8 text-slate-600"></i>`}
+        <div class="font-mono text-xs text-slate-400">${attendee.id}</div>
+      </div>
+    </div>
+    <div class="notch -top-3 right-[calc(120px+1px)] -translate-x-1/2 border-b border-sky-400/20"></div>
+    <div class="notch -bottom-3 right-[calc(120px+1px)] -translate-x-1/2 border-t border-sky-400/20"></div>
+    <div class="border-t border-dashed border-slate-600/50 p-3 flex justify-center">
+      <svg id="${barId}" class="max-w-full"></svg>
+    </div>
+  </div>`;
+}
+
+function renderTicketView() {
+  const attendee = state.attendees.find(a => a.id === state.currentTicketId);
+  if (!attendee) return `${navbar()}<div class="max-w-md mx-auto px-4 py-16 text-center text-slate-400">لم يتم العثور على البيانات</div>`;
+  const showTicket = ticketsCurrentlyVisible() && attendee.status === "approved";
+  const ts = state.config?.ticketSettings;
+
+  return `
+  ${navbar()}
+  <div class="max-w-lg mx-auto px-4 py-10 fade-in">
+    <button data-nav="landing" class="text-slate-400 text-sm mb-4 flex items-center gap-1 hover:text-sky-400">
+      <i data-lucide="arrow-right" class="w-4 h-4"></i> الرئيسية
+    </button>
+
+    ${attendee.status === "pending" ? `
+    <div class="glass rounded-2xl p-4 mb-5 border border-gold-500/30 flex items-start gap-3">
+      <i data-lucide="hourglass" class="w-5 h-5 text-gold-400 shrink-0 mt-0.5"></i>
+      <div class="text-sm">
+        <div class="font-bold text-gold-400 mb-0.5">في انتظار الاعتماد — الدفع نقدًا</div>
+        <div class="text-slate-400">من فضلك سدد الرسوم لدى مسؤول الحدث لتفعيل حجزك.</div>
+      </div>
+    </div>` : (!showTicket ? `
+    <div class="glass rounded-2xl p-4 mb-5 border border-sky-400/30 flex items-start gap-3">
+      <i data-lucide="clock" class="w-5 h-5 text-sky-400 shrink-0 mt-0.5"></i>
+      <div class="text-sm">
+        <div class="font-bold text-sky-400 mb-0.5">تم اعتماد حجزك ✔</div>
+        <div class="text-slate-400">التذكرة هتظهر بالتفاصيل الكاملة ${ts?.releaseDateTime ? `يوم ${fmtDateTime(ts.releaseDateTime)}` : 'قريبًا'}.</div>
+      </div>
+    </div>` : "")}
+
+    ${boardingPassHTML(attendee, { suffix: "main" })}
+
+    <div class="mt-5 bg-gold-500/10 border border-gold-500/20 rounded-2xl p-4 text-center text-sm text-gold-300 flex items-center gap-2 justify-center">
+      <i data-lucide="alert-triangle" class="w-4 h-4"></i>
+      لازم تعمل Screenshot للرقم ده دلوقتي — هتحتاجه للاستعلام عن حجزك
+    </div>
+    <button id="copy-id-btn" data-copy="${attendee.id}" class="w-full mt-3 glass-light py-3 rounded-xl font-bold flex items-center justify-center gap-2 hover:bg-white/10">
+      <i data-lucide="copy" class="w-4 h-4"></i> نسخ رقم الحجز
+    </button>
+  </div>`;
+}
+
+function renderTicketCanvases(attendee, suffix) {
+  const qrEl = document.getElementById(`qr-${attendee.id}-${suffix}`);
+  const barEl = document.getElementById(`bar-${attendee.id}-${suffix}`);
+  if (qrEl && window.QRCode) {
+    QRCode.toCanvas(qrEl, attendee.id, { width: 90, margin: 1, color: { dark: "#0a1428", light: "#e2e8f0" } }, () => {});
+  }
+  if (barEl && window.JsBarcode) {
+    try { JsBarcode(barEl, attendee.id, { format: "CODE128", height: 34, displayValue: false, background: "transparent", lineColor: "#94a3b8", width: 1.6 }); } catch {}
+  }
+}
+
+/* ========================================================================
+   ADMIN LOGIN
+   ======================================================================== */
+function renderAdminLogin() {
+  return `
+  ${navbar()}
+  <div class="max-w-sm mx-auto px-4 py-20 fade-in">
+    <div class="glass rounded-3xl p-8 text-center">
+      <i data-lucide="shield-check" class="w-10 h-10 text-sky-400 mx-auto mb-4"></i>
+      <h2 class="text-xl font-bold mb-1">Admin Gateway</h2>
+      <p class="text-slate-400 text-sm mb-6">دخول مسؤول الحدث</p>
+      <form id="admin-login-form" class="space-y-3">
+        <input name="pin" type="password" required placeholder="Password" class="w-full glass-light rounded-xl px-4 py-3 outline-none text-center focus:ring-2 focus:ring-sky-400/50" />
+        <button class="w-full btn-primary py-3 rounded-xl font-bold">دخول</button>
+      </form>
+    </div>
+  </div>`;
+}
+
+function handleAdminLoginSubmit(e) {
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  const pin = fd.get("pin");
+  const real = state.config?.eventDetails?.adminPin || "Admin";
+  if (pin === real) {
+    state.isAdmin = true;
+    sessionStorage.setItem("isAdmin", "true");
+    state.view = "admin-dashboard";
+    render();
+    toast("مرحبًا بك يا مسؤول 👋", "success");
+  } else {
+    toast("كلمة المرور غير صحيحة", "error");
+  }
+}
+
+/* ========================================================================
+   ADMIN DASHBOARD
+   ======================================================================== */
+function renderAdminDashboard() {
+  if (!state.isAdmin) { state.view = "admin-login"; return renderAdminLogin(); }
+  const pending = state.attendees.filter(a => a.status === "pending");
+  const approved = state.attendees.filter(a => a.status === "approved");
+
+  return `
+  ${navbar()}
+  <div class="max-w-6xl mx-auto px-4 py-8 fade-in">
+    <div class="flex items-center justify-between mb-6 flex-wrap gap-3">
+      <h2 class="text-2xl font-extrabold flex items-center gap-2"><i data-lucide="layout-dashboard" class="text-sky-400"></i> لوحة تحكم الأدمن</h2>
+      <button id="admin-logout" class="glass-light px-4 py-2 rounded-xl text-sm hover:bg-white/10 flex items-center gap-1.5">
+        <i data-lucide="log-out" class="w-4 h-4"></i> خروج
+      </button>
+    </div>
+
+    <div class="grid grid-cols-2 md:grid-cols-4 gap-4 mb-8">
+      ${statCard("users", pending.length, "قيد الانتظار", "text-gold-400")}
+      ${statCard("check-circle", approved.length, "معتمد", "text-emerald-400")}
+      ${statCard("layers", (state.config?.groups || []).length, "جروبات", "text-sky-400")}
+      ${statCard("clock", (state.config?.slots || []).length, "رحلات/مواعيد", "text-sky-400")}
+    </div>
+
+    <!-- Approval engine -->
+    <div class="glass rounded-2xl p-5 mb-8">
+      <h3 class="font-bold mb-3 flex items-center gap-2"><i data-lucide="scan-line" class="w-4 h-4 text-sky-400"></i> محرك الاعتماد السريع</h3>
+      <div class="grid md:grid-cols-2 gap-4">
+        <form id="approve-by-id-form" class="flex gap-2">
+          <input name="approveId" placeholder="ادخل رقم الحجز FL-XXXX" class="flex-1 glass-light rounded-xl px-4 py-2.5 outline-none font-mono uppercase focus:ring-2 focus:ring-sky-400/50" />
+          <button class="btn-primary px-4 rounded-xl font-bold text-sm">اعتماد</button>
+        </form>
+        <button id="toggle-scanner" class="glass-light rounded-xl px-4 py-2.5 font-bold text-sm flex items-center justify-center gap-2 hover:bg-white/10">
+          <i data-lucide="camera" class="w-4 h-4"></i> ${state.scannerActive ? "إيقاف الكاميرا" : "مسح QR بالكاميرا"}
+        </button>
+      </div>
+      <div id="qr-reader" class="${state.scannerActive ? '' : 'hidden'} mt-4 rounded-xl overflow-hidden max-w-sm mx-auto"></div>
+    </div>
+
+    <!-- Tabs -->
+    <div class="flex gap-2 mb-4">
+      <button data-tab="pending" class="px-4 py-2 rounded-xl text-sm font-bold ${state.adminTab === 'pending' ? 'btn-primary' : 'glass-light hover:bg-white/10'}">قيد الانتظار (${pending.length})</button>
+      <button data-tab="approved" class="px-4 py-2 rounded-xl text-sm font-bold ${state.adminTab === 'approved' ? 'btn-primary' : 'glass-light hover:bg-white/10'}">معتمد (${approved.length})</button>
+      <button data-tab="logistics" class="px-4 py-2 rounded-xl text-sm font-bold ${state.adminTab === 'logistics' ? 'btn-primary' : 'glass-light hover:bg-white/10'}">إعدادات الرحلة</button>
+      <button data-tab="ticketctl" class="px-4 py-2 rounded-xl text-sm font-bold ${state.adminTab === 'ticketctl' ? 'btn-primary' : 'glass-light hover:bg-white/10'}">التذاكر والإعلانات</button>
+    </div>
+
+    <div class="glass rounded-2xl p-5">
+      ${state.adminTab === "pending" ? renderPendingTab(pending) : ""}
+      ${state.adminTab === "approved" ? renderApprovedTab(approved) : ""}
+      ${state.adminTab === "logistics" ? renderLogisticsTab() : ""}
+      ${state.adminTab === "ticketctl" ? renderTicketCtlTab() : ""}
+    </div>
+  </div>`;
+}
+
+function statCard(icon, num, label, colorClass) {
+  return `<div class="glass rounded-2xl p-4 text-center">
+    <i data-lucide="${icon}" class="w-5 h-5 mx-auto mb-2 ${colorClass}"></i>
+    <div class="text-2xl font-black">${num}</div>
+    <div class="text-xs text-slate-400">${label}</div>
+  </div>`;
+}
+
+function renderPendingTab(pending) {
+  if (!pending.length) return `<div class="text-center text-slate-500 py-10">لا يوجد طلبات قيد الانتظار</div>`;
+  return `<div class="overflow-x-auto">
+  <table class="w-full text-sm">
+    <thead><tr class="text-slate-400 text-right border-b border-slate-700/50">
+      <th class="py-2">الاسم</th><th>الموبايل</th><th>الرقم</th><th></th>
+    </tr></thead>
+    <tbody>
+      ${pending.map(a => `
+      <tr class="border-b border-slate-800/50">
+        <td class="py-2.5">${escapeHtml(a.fullName)}</td>
+        <td class="text-slate-400">${escapeHtml(a.phone)}</td>
+        <td class="font-mono text-sky-400">${a.id}</td>
+        <td class="text-left">
+          <button data-approve="${a.id}" class="bg-emerald-600/80 hover:bg-emerald-600 px-3 py-1.5 rounded-lg text-xs font-bold">اعتماد ✔</button>
+        </td>
+      </tr>`).join("")}
+    </tbody>
+  </table></div>`;
+}
+
+function renderApprovedTab(approved) {
+  if (!approved.length) return `<div class="text-center text-slate-500 py-10">لا يوجد حاليًا معتمدين</div>`;
+  return `<div class="overflow-x-auto">
+  <table class="w-full text-sm">
+    <thead><tr class="text-slate-400 text-right border-b border-slate-700/50">
+      <th class="py-2">الاسم</th><th>الرقم</th><th>الجروب</th><th>الرحلة</th><th></th>
+    </tr></thead>
+    <tbody>
+      ${approved.map(a => { const g = getGroup(a.groupId); const s = getSlot(a.slotId); return `
+      <tr class="border-b border-slate-800/50">
+        <td class="py-2.5">${escapeHtml(a.fullName)}</td>
+        <td class="font-mono text-sky-400">${a.id}</td>
+        <td>${g ? `<span class="inline-flex items-center gap-1.5"><span class="w-2 h-2 rounded-full inline-block" style="background:${g.color}"></span>${escapeHtml(g.name)}</span>` : "—"}</td>
+        <td class="text-slate-400 text-xs">${s ? fmtDateTime(s.dateTime) : "—"}</td>
+        <td class="text-left flex gap-1.5 justify-end py-2.5">
+          <button data-view-ticket="${a.id}" class="glass-light px-2.5 py-1.5 rounded-lg text-xs" title="عرض التذكرة"><i data-lucide="eye" class="w-3.5 h-3.5"></i></button>
+          <button data-revoke="${a.id}" class="bg-red-600/70 hover:bg-red-600 px-2.5 py-1.5 rounded-lg text-xs" title="سحب الاعتماد"><i data-lucide="x" class="w-3.5 h-3.5"></i></button>
+          <button data-delete="${a.id}" class="bg-slate-700/70 hover:bg-slate-700 px-2.5 py-1.5 rounded-lg text-xs" title="حذف"><i data-lucide="trash-2" class="w-3.5 h-3.5"></i></button>
+        </td>
+      </tr>`; }).join("")}
+    </tbody>
+  </table></div>
+  <button id="export-pdf-btn" class="mt-5 btn-primary px-5 py-3 rounded-xl font-bold flex items-center gap-2">
+    <i data-lucide="file-down" class="w-4 h-4"></i> تصدير كل التذاكر PDF
+  </button>`;
+}
+
+function renderLogisticsTab() {
+  const ev = state.config?.eventDetails || {};
+  const groups = state.config?.groups || [];
+  const slots = state.config?.slots || [];
+  return `
+  <div class="grid md:grid-cols-2 gap-6">
+    <div>
+      <h4 class="font-bold mb-3">بيانات الرحلة</h4>
+      <form id="event-details-form" class="space-y-3">
+        <input name="from" value="${escapeHtml(ev.from||'')}" placeholder="From" class="w-full glass-light rounded-lg px-3 py-2 text-sm outline-none" />
+        <input name="to" value="${escapeHtml(ev.to||'')}" placeholder="To" class="w-full glass-light rounded-lg px-3 py-2 text-sm outline-none" />
+        <input name="adminPin" value="${escapeHtml(ev.adminPin||'')}" placeholder="Admin password" class="w-full glass-light rounded-lg px-3 py-2 text-sm outline-none font-mono" />
+        <button class="btn-primary px-4 py-2 rounded-lg text-sm font-bold">حفظ</button>
+      </form>
+
+      <h4 class="font-bold mt-6 mb-3">الجروبات (${groups.length})</h4>
+      <div class="space-y-2 mb-3">
+        ${groups.map(g => `<div class="flex items-center gap-2 glass-light rounded-lg px-3 py-2 text-sm">
+          <span class="w-3 h-3 rounded-full" style="background:${g.color}"></span>
+          <span class="flex-1">${escapeHtml(g.name)}</span>
+          <button data-del-group="${g.id}" class="text-red-400 hover:text-red-300"><i data-lucide="trash-2" class="w-3.5 h-3.5"></i></button>
+        </div>`).join("")}
+      </div>
+      <form id="add-group-form" class="flex gap-2">
+        <input name="name" required placeholder="اسم الجروب" class="flex-1 glass-light rounded-lg px-3 py-2 text-sm outline-none" />
+        <input name="color" type="color" value="#0ea5e9" class="w-10 rounded-lg bg-transparent" />
+        <button class="glass-light px-3 rounded-lg text-sm font-bold hover:bg-white/10">إضافة</button>
+      </form>
+    </div>
+
+    <div>
+      <h4 class="font-bold mb-3">مواعيد الرحلات (${slots.length})</h4>
+      <div class="space-y-2 mb-3 max-h-64 overflow-y-auto">
+        ${slots.map(s => `<div class="glass-light rounded-lg px-3 py-2 text-sm flex items-center justify-between">
+          <div><div class="font-semibold">${fmtDateTime(s.dateTime)}</div><div class="text-slate-400 text-xs">${escapeHtml(s.assemblyPoint||'')} • سعة ${s.capacity}</div></div>
+          <button data-del-slot="${s.id}" class="text-red-400 hover:text-red-300"><i data-lucide="trash-2" class="w-3.5 h-3.5"></i></button>
+        </div>`).join("") || `<div class="text-slate-500 text-sm">لا يوجد مواعيد بعد</div>`}
+      </div>
+      <form id="add-slot-form" class="space-y-2">
+        <input name="dateTime" type="datetime-local" required class="w-full glass-light rounded-lg px-3 py-2 text-sm outline-none" />
+        <input name="assemblyPoint" placeholder="نقطة التجمع" class="w-full glass-light rounded-lg px-3 py-2 text-sm outline-none" />
+        <input name="capacity" type="number" min="1" placeholder="السعة القصوى" required class="w-full glass-light rounded-lg px-3 py-2 text-sm outline-none" />
+        <button class="btn-primary w-full py-2 rounded-lg text-sm font-bold">إضافة موعد</button>
+      </form>
+    </div>
+  </div>`;
+}
+
+function renderTicketCtlTab() {
+  const ts = state.config?.ticketSettings || {};
+  const vf = ts.visibleFields || {};
+  const ev = state.config?.eventDetails || {};
+  const fieldLabels = { photo: "الصورة", groupName: "اسم الجروب", groupBadge: "لون الجروب", slotDetails: "موعد الرحلة", assemblyPoint: "نقطة التجمع", qrCode: "QR Code" };
+  return `
+  <div class="grid md:grid-cols-2 gap-6">
+    <div>
+      <h4 class="font-bold mb-3">إظهار التذاكر</h4>
+      <div class="glass-light rounded-xl p-4 space-y-3 mb-6">
+        <label class="flex items-center justify-between cursor-pointer">
+          <span class="text-sm">إظهار فوري للتذاكر الآن</span>
+          <input id="toggle-release" type="checkbox" ${ts.isReleased ? "checked" : ""} class="w-5 h-5 accent-sky-400" />
+        </label>
+        <div>
+          <label class="text-xs text-slate-400 block mb-1">أو حدد موعد ظهور تلقائي</label>
+          <input id="release-datetime" type="datetime-local" value="${ts.releaseDateTime ? ts.releaseDateTime.slice(0,16) : ''}" class="w-full glass-light rounded-lg px-3 py-2 text-sm outline-none" />
+        </div>
+        <button id="save-release" class="btn-primary w-full py-2 rounded-lg text-sm font-bold">حفظ إعدادات الإظهار</button>
+      </div>
+
+      <h4 class="font-bold mb-3">حقول التذكرة الظاهرة</h4>
+      <div class="glass-light rounded-xl p-4 space-y-2">
+        ${Object.entries(fieldLabels).map(([key,label]) => `
+        <label class="flex items-center justify-between cursor-pointer text-sm">
+          <span>${label}</span>
+          <input data-field-toggle="${key}" type="checkbox" ${vf[key] ? "checked" : ""} class="w-4 h-4 accent-sky-400" />
+        </label>`).join("")}
+      </div>
+    </div>
+    <div>
+      <h4 class="font-bold mb-3">إعلان عام (يظهر بالصفحة الرئيسية)</h4>
+      <form id="announcement-form" class="space-y-3">
+        <textarea name="announcement" rows="4" class="w-full glass-light rounded-lg px-3 py-2 text-sm outline-none">${escapeHtml(ev.announcement||'')}</textarea>
+        <button class="btn-primary px-4 py-2 rounded-lg text-sm font-bold">نشر الإعلان</button>
+      </form>
+    </div>
+  </div>`;
+}
+
+/* ========================================================================
+   ADMIN ACTIONS
+   ======================================================================== */
+async function approveAttendee(id) {
+  const attendee = state.attendees.find(a => a.id === id);
+  if (!attendee) { toast("رقم الحجز غير موجود", "error"); return; }
+  if (attendee.status === "approved") { toast("تم اعتماده بالفعل", "info"); return; }
+  const groups = state.config?.groups || [];
+  const slots = state.config?.slots || [];
+  const groupId = assignGroup(attendee, groups, state.attendees);
+  const slotId = assignSlot(slots, state.attendees);
+  try {
+    await updateDoc(doc(db, "attendees", attendee._docId), {
+      status: "approved", groupId, slotId, isGroupLocked: true
+    });
+    toast(`تم اعتماد ${attendee.fullName} ✔`, "success");
+  } catch (err) { console.error(err); toast("فشل الاعتماد — راجع صلاحيات Firebase", "error"); }
+}
+
+async function revokeAttendee(id) {
+  const attendee = state.attendees.find(a => a.id === id);
+  if (!attendee) return;
+  try {
+    await updateDoc(doc(db, "attendees", attendee._docId), { status: "pending" });
+    toast("تم سحب الاعتماد", "info");
+  } catch (err) { console.error(err); toast("فشلت العملية", "error"); }
+}
+
+async function deleteAttendee(id) {
+  const attendee = state.attendees.find(a => a.id === id);
+  if (!attendee) return;
+  if (!confirm(`تأكيد حذف ${attendee.fullName}؟`)) return;
+  try {
+    await deleteDoc(doc(db, "attendees", attendee._docId));
+    toast("تم الحذف", "info");
+  } catch (err) { console.error(err); toast("فشل الحذف", "error"); }
+}
+
+async function saveConfig(partial) {
+  try {
+    await updateDoc(doc(db, "config", "main"), partial);
+  } catch (err) { console.error(err); toast("فشل الحفظ — راجع صلاحيات Firebase", "error"); }
+}
+
+let html5QrInstance = null;
+async function toggleScanner() {
+  state.scannerActive = !state.scannerActive;
+  render();
+  if (state.scannerActive) {
+    try {
+      html5QrInstance = new Html5Qrcode("qr-reader");
+      await html5QrInstance.start(
+        { facingMode: "environment" },
+        { fps: 10, qrbox: 220 },
+        async (decodedText) => {
+          await approveAttendee(decodedText.trim().toUpperCase());
+          await stopScanner();
+        },
+        () => {}
+      );
+    } catch (err) {
+      console.error(err);
+      toast("تعذر تشغيل الكاميرا — تأكد من صلاحية الوصول", "error");
+      state.scannerActive = false; render();
+    }
+  } else {
+    await stopScanner();
+  }
+}
+async function stopScanner() {
+  if (html5QrInstance) { try { await html5QrInstance.stop(); html5QrInstance.clear(); } catch {} html5QrInstance = null; }
+  state.scannerActive = false;
+  render();
+}
+
+async function exportAllTicketsPDF() {
+  const approved = state.attendees.filter(a => a.status === "approved");
+  if (!approved.length) { toast("لا يوجد تذاكر معتمدة للتصدير", "error"); return; }
+  toast("جاري تجهيز ملف PDF...", "info");
+  const hidden = document.getElementById("hidden-render");
+  const { jsPDF } = window.jspdf;
+  const pdf = new jsPDF({ unit: "px", format: [560, 340] });
+  let first = true;
+  for (const a of approved) {
+    hidden.innerHTML = `<div id="export-card" style="width:520px;">${boardingPassHTML(a, { suffix: "export" })}</div>`;
+    lucide.createIcons();
+    renderTicketCanvases(a, "export");
+    await new Promise(r => setTimeout(r, 60));
+    const canvas = await html2canvas(document.getElementById("export-card"), { backgroundColor: "#0a1428", scale: 2 });
+    const imgData = canvas.toDataURL("image/png");
+    const w = 540, h = (canvas.height / canvas.width) * w;
+    if (!first) pdf.addPage([560, h + 20]);
+    pdf.addImage(imgData, "PNG", 10, 10, w, h);
+    first = false;
+  }
+  hidden.innerHTML = "";
+  pdf.save("boarding-passes.pdf");
+  toast("تم تصدير الملف بنجاح ✅", "success");
+}
+
+/* ========================================================================
+   EVENT HANDLERS
+   ======================================================================== */
+function attachHandlers() {
+  document.querySelectorAll("[data-nav]").forEach(el => el.addEventListener("click", () => {
+    state.view = el.dataset.nav; render();
+  }));
+
+  const regForm = document.getElementById("register-form");
+  if (regForm) regForm.addEventListener("submit", handleRegisterSubmit);
+
+  const photoInput = document.getElementById("photo-input");
+  if (photoInput) photoInput.addEventListener("change", (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    state.photoFile = file;
+    const reader = new FileReader();
+    reader.onload = () => {
+      document.getElementById("photo-preview").innerHTML = `<img src="${reader.result}" class="w-full h-full object-cover" />`;
+    };
+    reader.readAsDataURL(file);
+  });
+
+  const searchForm = document.getElementById("search-form");
+  if (searchForm) searchForm.addEventListener("submit", handleSearchSubmit);
+
+  const copyBtn = document.getElementById("copy-id-btn");
+  if (copyBtn) copyBtn.addEventListener("click", () => {
+    navigator.clipboard.writeText(copyBtn.dataset.copy).then(() => toast("تم نسخ الرقم ✔", "success"));
+  });
+
+  const adminLoginForm = document.getElementById("admin-login-form");
+  if (adminLoginForm) adminLoginForm.addEventListener("submit", handleAdminLoginSubmit);
+
+  const logoutBtn = document.getElementById("admin-logout");
+  if (logoutBtn) logoutBtn.addEventListener("click", () => {
+    state.isAdmin = false; sessionStorage.removeItem("isAdmin"); state.view = "landing"; render();
+  });
+
+  document.querySelectorAll("[data-tab]").forEach(el => el.addEventListener("click", () => {
+    state.adminTab = el.dataset.tab; render();
+  }));
+
+  const approveByIdForm = document.getElementById("approve-by-id-form");
+  if (approveByIdForm) approveByIdForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const id = new FormData(e.target).get("approveId")?.trim().toUpperCase();
+    if (id) { await approveAttendee(id); e.target.reset(); }
+  });
+
+  const toggleScannerBtn = document.getElementById("toggle-scanner");
+  if (toggleScannerBtn) toggleScannerBtn.addEventListener("click", toggleScanner);
+
+  document.querySelectorAll("[data-approve]").forEach(el => el.addEventListener("click", () => approveAttendee(el.dataset.approve)));
+  document.querySelectorAll("[data-revoke]").forEach(el => el.addEventListener("click", () => revokeAttendee(el.dataset.revoke)));
+  document.querySelectorAll("[data-delete]").forEach(el => el.addEventListener("click", () => deleteAttendee(el.dataset.delete)));
+  document.querySelectorAll("[data-view-ticket]").forEach(el => el.addEventListener("click", () => {
+    state.currentTicketId = el.dataset.viewTicket; state.view = "ticket"; render();
+  }));
+
+  const exportBtn = document.getElementById("export-pdf-btn");
+  if (exportBtn) exportBtn.addEventListener("click", exportAllTicketsPDF);
+
+  const eventDetailsForm = document.getElementById("event-details-form");
+  if (eventDetailsForm) eventDetailsForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    await saveConfig({ eventDetails: { ...state.config.eventDetails, from: fd.get("from"), to: fd.get("to"), adminPin: fd.get("adminPin") } });
+    toast("تم الحفظ ✔", "success");
+  });
+
+  const addGroupForm = document.getElementById("add-group-form");
+  if (addGroupForm) addGroupForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const groups = [...(state.config.groups || []), { id: "group_" + Date.now(), name: fd.get("name"), color: fd.get("color") }];
+    await saveConfig({ groups });
+  });
+  document.querySelectorAll("[data-del-group]").forEach(el => el.addEventListener("click", async () => {
+    const groups = (state.config.groups || []).filter(g => g.id !== el.dataset.delGroup);
+    await saveConfig({ groups });
+  }));
+
+  const addSlotForm = document.getElementById("add-slot-form");
+  if (addSlotForm) addSlotForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const slots = [...(state.config.slots || []), {
+      id: "slot_" + Date.now(),
+      dateTime: fd.get("dateTime"),
+      assemblyPoint: fd.get("assemblyPoint"),
+      capacity: parseInt(fd.get("capacity"), 10)
+    }];
+    await saveConfig({ slots });
+  });
+  document.querySelectorAll("[data-del-slot]").forEach(el => el.addEventListener("click", async () => {
+    const slots = (state.config.slots || []).filter(s => s.id !== el.dataset.delSlot);
+    await saveConfig({ slots });
+  }));
+
+  const toggleRelease = document.getElementById("toggle-release");
+  const saveReleaseBtn = document.getElementById("save-release");
+  if (saveReleaseBtn) saveReleaseBtn.addEventListener("click", async () => {
+    const releaseDateTime = document.getElementById("release-datetime").value;
+    await saveConfig({ ticketSettings: { ...state.config.ticketSettings, isReleased: toggleRelease.checked, releaseDateTime: releaseDateTime ? new Date(releaseDateTime).toISOString() : "" } });
+    toast("تم حفظ إعدادات الإظهار ✔", "success");
+  });
+
+  document.querySelectorAll("[data-field-toggle]").forEach(el => el.addEventListener("change", async () => {
+    const vf = { ...(state.config.ticketSettings.visibleFields || {}), [el.dataset.fieldToggle]: el.checked };
+    await saveConfig({ ticketSettings: { ...state.config.ticketSettings, visibleFields: vf } });
+  }));
+
+  const announcementForm = document.getElementById("announcement-form");
+  if (announcementForm) announcementForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const announcement = new FormData(e.target).get("announcement");
+    await saveConfig({ eventDetails: { ...state.config.eventDetails, announcement } });
+    toast("تم نشر الإعلان ✔", "success");
+  });
+
+  // render QR/barcode canvases for any ticket currently shown
+  if (state.view === "ticket") {
+    const attendee = state.attendees.find(a => a.id === state.currentTicketId);
+    if (attendee) setTimeout(() => renderTicketCanvases(attendee, "main"), 30);
+  }
+}
+</script>
+</body>
+</html>
